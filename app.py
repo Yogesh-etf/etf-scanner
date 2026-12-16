@@ -4,7 +4,7 @@ import yfinance as yf
 import streamlit as st
 
 # ==============================================================================
-# 1. PAGE CONFIG & MOBILE-FRIENDLY CSS (NO HEADER OVERLAP, CLEAR REFRESH ICON)
+# 1. PAGE CONFIG & MOBILE-FRIENDLY CSS
 # ==============================================================================
 st.set_page_config(page_title="M1 ETF Scanner", layout="wide", initial_sidebar_state="collapsed")
 
@@ -16,7 +16,6 @@ st.markdown("""
             padding-left: 0.7rem !important;
             padding-right: 0.7rem !important;
         }
-        /* Top-left Refresh button + Heading ek j line ma clear rahe te mate */
         div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type {
             display: flex !important;
             flex-direction: row !important;
@@ -99,7 +98,7 @@ with st.sidebar:
     st.info(f"**Per Slot:** ₹{per_slot_amt:,.0f} ({100/max_slots:.1f}%)")
 
 # ==============================================================================
-# 3. TRADINGVIEW WILDER RSI(14) & LIVE INTRADAY INJECTION
+# 3. EXACT ZERODHA / TRADINGVIEW WILDER RSI(14) & 10Y + INTRADAY SYNC
 # ==============================================================================
 def calculate_tv_wilder_rsi(series, period=14):
     clean = series.dropna()
@@ -121,28 +120,29 @@ def calculate_tv_wilder_rsi(series, period=14):
         rsi.iloc[idx] = 100.0 if al == 0 else 100.0 - (100.0 / (1.0 + (ag / al)))
     return rsi.reindex(series.index)
 
-@st.cache_data(ttl=60)  # 1-minute cache for live market updates
+@st.cache_data(ttl=60)
 def fetch_live_market_data():
     tickers = list(ETF_UNIVERSE.keys()) + [BENCHMARK]
 
-    # Step A: Historical 2Y Daily Data
-    raw_hist = yf.download(tickers, period="2y", interval="1d", auto_adjust=False, progress=False)
-    d_high = raw_hist["High"].copy()
-    d_close = raw_hist["Close"].copy()
+    # Step A: 10Y Split-Adjusted Daily Data (Zerodha Wilder RSI convergence mate)
+    raw_hist = yf.download(tickers, period="10y", interval="1d", auto_adjust=True, progress=False)
+    if isinstance(raw_hist.columns, pd.MultiIndex):
+        d_high = raw_hist["High"].copy()
+        d_close = raw_hist["Close"].copy()
+    else:
+        d_high = raw_hist[["High"]].copy()
+        d_close = raw_hist[["Close"]].copy()
 
-    # Normalize index to clean dates (tz-naive)
     d_high.index = pd.to_datetime(d_high.index).tz_localize(None).normalize()
     d_close.index = pd.to_datetime(d_close.index).tz_localize(None).normalize()
     d_high = d_high[~d_high.index.duplicated(keep="last")].sort_index()
     d_close = d_close[~d_close.index.duplicated(keep="last")].sort_index()
 
-    # Step B: Live Intraday 5m Data (so RSI & EMA20 update live during market hours)
+    # Step B: Sync last 5 days from 5m intraday feed (fixes missing yesterday close at morning)
     now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
-    today_date = now_ist.tz_localize(None).normalize()
-
     try:
-        raw_intra = yf.download(tickers, period="5d", interval="5m", auto_adjust=False, progress=False)
-        if not raw_intra.empty and "Close" in raw_intra:
+        raw_intra = yf.download(tickers, period="5d", interval="5m", auto_adjust=True, progress=False)
+        if not raw_intra.empty and isinstance(raw_intra.columns, pd.MultiIndex) and "Close" in raw_intra.columns.get_level_values(0):
             intra_c = raw_intra["Close"].copy()
             intra_h = raw_intra["High"].copy()
 
@@ -150,31 +150,30 @@ def fetch_live_market_data():
                 intra_c.index = intra_c.index.tz_convert("Asia/Kolkata").tz_localize(None)
                 intra_h.index = intra_h.index.tz_convert("Asia/Kolkata").tz_localize(None)
 
-            today_intra_c = intra_c[intra_c.index.normalize() == today_date]
-            today_intra_h = intra_h[intra_h.index.normalize() == today_date]
+            intra_daily_c = intra_c.groupby(intra_c.index.normalize()).last()
+            intra_daily_h = intra_h.groupby(intra_h.index.normalize()).max()
 
-            if not today_intra_c.empty:
-                if today_date not in d_close.index:
-                    d_close.loc[today_date] = np.nan
-                    d_high.loc[today_date] = np.nan
+            for dt_idx in intra_daily_c.index:
+                if dt_idx not in d_close.index:
+                    d_close.loc[dt_idx] = np.nan
+                    d_high.loc[dt_idx] = np.nan
 
                 for t in tickers:
-                    if t in today_intra_c.columns:
-                        valid_c = today_intra_c[t].dropna()
-                        valid_h = today_intra_h[t].dropna()
-                        if not valid_c.empty:
-                            live_p = float(valid_c.iloc[-1])
-                            d_close.loc[today_date, t] = live_p
-                            prev_h = d_high.loc[today_date, t]
-                            live_h = float(valid_h.max()) if not valid_h.empty else live_p
-                            d_high.loc[today_date, t] = live_h if pd.isna(prev_h) else max(float(prev_h), live_h)
+                    if t in intra_daily_c.columns and pd.notna(intra_daily_c.loc[dt_idx, t]):
+                        # Update if daily bar is missing OR if it's the latest 2 trading days
+                        if pd.isna(d_close.loc[dt_idx, t]) or dt_idx >= d_close.index[-2]:
+                            d_close.loc[dt_idx, t] = float(intra_daily_c.loc[dt_idx, t])
+                        if t in intra_daily_h.columns and pd.notna(intra_daily_h.loc[dt_idx, t]):
+                            cur_h = d_high.loc[dt_idx, t]
+                            new_h = float(intra_daily_h.loc[dt_idx, t])
+                            d_high.loc[dt_idx, t] = new_h if pd.isna(cur_h) else max(float(cur_h), new_h)
     except Exception:
-        pass  # Fallback smoothly to daily closes if intraday feed is temporarily unavailable
+        pass
 
-    d_high = d_high.ffill()
-    d_close = d_close.ffill()
+    d_high = d_high.sort_index().ffill()
+    d_close = d_close.sort_index().ffill()
 
-    # Step C: Resample to Weekly Friday (includes today's live price in current week)
+    # Step C: Resample to Weekly Friday candles (matching Zerodha Weekly timeframe)
     w_close = d_close.resample("W-FRI").last()
     bench_w = w_close[BENCHMARK].ffill()
 
@@ -221,7 +220,8 @@ def fetch_live_market_data():
             "RS 4W": round(rs_vel_4w, 2)
         })
 
-    updated_str = now_ist.strftime("%d-%b %I:%M:%S %p IST")
+    last_bar_dt = d_close.index[-1].strftime("%d-%b-%Y")
+    updated_str = f"Last Candle: {last_bar_dt} | Synced: {now_ist.strftime('%I:%M %p IST')}"
     return pd.DataFrame(metrics_list), updated_str
 
 # ==============================================================================
@@ -233,13 +233,13 @@ with h_col1:
         st.cache_data.clear()
         st.rerun()
 
-with st.spinner("Fetching live prices & RSI..."):
+with st.spinner("Syncing 10Y history & latest closing RSI..."):
     base_df, last_updated = fetch_live_market_data()
 
 with h_col2:
     st.markdown(f"""
         <div class="mobile-header">📊 M1 Weekly ETF Scanner</div>
-        <div class="mobile-sub">Live Updated: {last_updated}</div>
+        <div class="mobile-sub">{last_updated}</div>
     """, unsafe_allow_html=True)
 
 # ==============================================================================
