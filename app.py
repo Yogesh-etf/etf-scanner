@@ -1,350 +1,251 @@
-import datetime
-import json
-import urllib.request
 import numpy as np
 import pandas as pd
-import pytz
-import streamlit as st
 import yfinance as yf
+import streamlit as st
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
-# પેજ સેટઅપ: સાઇડબાર આપોઆપ ઓપન રહેશે
-st.set_page_config(page_title="ETF Momentum Scanner", layout="wide", initial_sidebar_state="expanded")
+# ==============================================================================
+# 1. PAGE CONFIG & ETF UNIVERSE (16 ETFs + NIFTY 500 BENCHMARK)
+# ==============================================================================
+st.set_page_config(page_title="M1 ETF Momentum Scanner", layout="wide")
 
-# સિંગલ-સ્ક્રીન ફિટિંગ માટે કોમ્પેક્ટ લેઆઉટ CSS
-st.markdown("""
-    <style>
-    .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 0rem;
-        padding-left: 1.5rem;
-        padding-right: 1.5rem;
-    }
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    </style>
-""", unsafe_allow_html=True)
+st.title("📊 M1 Weekly ETF Momentum Scanner (Rising RS Edition)")
+st.caption("Rules: Weekly Close > 20 EMA | RSI(14) 60–75 | Mansfield RS > 0 | 4W RS Velocity > 0")
 
-# ફાઇનલ ૧૫ ETF બાસ્કેટ
-DEFAULT_ETFS = [
-    "PHARMABEES", "HDFCSML250", "METALIETF", "GOLDBEES",
-    "MODEFENCE", "JUNIORBEES", "MIDCAPIETF", "SILVERBEES",
-    "MOM30IETF", "COMMOIETF", "ITBEES", "VAL30IETF",
-    "CPSEETF", "AUTOBEES", "MOREALTY", "PSUBNKBEES"
-]
-BENCHMARK_SYMBOL = "^CRSLDX"  # Nifty 500
+BENCHMARK = "^CRSLDX"  # Nifty 500
 
-# સાઇડબાર સેટિંગ્સ
-st.sidebar.header("⚙️ Scanner Settings")
-use_rs_filter = st.sidebar.checkbox("Include Nifty 500 Mansfield RS Filter", value=True)
-use_mom_filter = st.sidebar.checkbox("Include 6M/12M Momentum Filter & Score", value=True)
-refresh = st.sidebar.button("🔄 Refresh Live Data")
+ETF_UNIVERSE = {
+    "MOREALTY.NS": "Equity",
+    "PSUBNKBEES.NS": "Equity",
+    "ITBEES.NS": "Equity",
+    "PHARMABEES.NS": "Equity",
+    "MODEFENCE.NS": "Equity",
+    "GOLDBEES.NS": "Commodity",
+    "HDFCSML250.NS": "Equity",
+    "AUTOBEES.NS": "Equity",
+    "JUNIORBEES.NS": "Equity",
+    "MIDCAPIETF.NS": "Equity",
+    "MOM30IETF.NS": "Equity",
+    "VAL30IETF.NS": "Equity",
+    "METALIETF.NS": "Equity",
+    "CPSEETF.NS": "Equity",
+    "COMMOIETF.NS": "Equity",
+    "SILVERBEES.NS": "Commodity"
+}
 
-selected_tickers = list(DEFAULT_ETFS)
+# ==============================================================================
+# 2. SIDEBAR: PORTFOLIO SLOT CALCULATOR & REFRESH
+# ==============================================================================
+with st.sidebar:
+    st.header("⚙️ Portfolio Settings")
+    total_capital = st.number_input("Total Capital (₹)", min_value=50000, value=1000000, step=50000)
+    max_slots = st.slider("Max Portfolio Slots", min_value=2, max_value=6, value=4)
+    open_slots = st.number_input("Currently Empty Slots", min_value=0, max_value=max_slots, value=1)
+    per_slot_amt = total_capital / max_slots
+    st.info(f"**Per Slot Allocation:** ₹{per_slot_amt:,.0f} ({100/max_slots:.1f}%)")
 
-# ટાઇટલ અને લાઇવ સમય
-ist_tz = pytz.timezone("Asia/Kolkata")
-now_ist = datetime.datetime.now(ist_tz)
-day_str = now_ist.strftime("%A")
+    if st.button("🔄 Refresh Live Data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
-st.markdown(f"""
-    <div style='display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;'>
-        <h3 style='margin: 0; color: #1E88E5;'>📊 ETF Momentum & RS Scanner</h3>
-        <span style='color: gray; font-size: 13px;'>{day_str} | {now_ist.strftime('%d-%b-%Y %I:%M %p')} IST</span>
-    </div>
-""", unsafe_allow_html=True)
-
-# TradingView-Exact Wilder's RSI Function
-def calculate_tradingview_rsi(series, period=14):
-    series = series.dropna()
-    if len(series) <= period + 1:
-        return np.nan
-    delta = series.diff()
+# ==============================================================================
+# 3. DATA FETCHING & TRADINGVIEW WILDER RSI(14)
+# ==============================================================================
+def calculate_tv_wilder_rsi(series, period=14):
+    clean = series.dropna()
+    if len(clean) <= period + 1:
+        return pd.Series(index=series.index, data=np.nan)
+    delta = clean.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
-    avg_gain = gain.iloc[1:period+1].mean()
-    avg_loss = loss.iloc[1:period+1].mean()
-    for i in range(period + 1, len(series)):
-        avg_gain = (avg_gain * (period - 1) + gain.iloc[i]) / period
-        avg_loss = (avg_loss * (period - 1) + loss.iloc[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+    avg_gain = pd.Series(index=clean.index, dtype=float)
+    avg_loss = pd.Series(index=clean.index, dtype=float)
+    avg_gain.iloc[period] = gain.iloc[1:period+1].mean()
+    avg_loss.iloc[period] = loss.iloc[1:period+1].mean()
+    for i in range(period + 1, len(clean)):
+        avg_gain.iloc[i] = (avg_gain.iloc[i-1] * (period - 1) + gain.iloc[i]) / period
+        avg_loss.iloc[i] = (avg_loss.iloc[i-1] * (period - 1) + loss.iloc[i]) / period
+    rsi = pd.Series(index=clean.index, dtype=float)
+    for idx in range(period, len(clean)):
+        al, ag = avg_loss.iloc[idx], avg_gain.iloc[idx]
+        rsi.iloc[idx] = 100.0 if al == 0 else 100.0 - (100.0 / (1.0 + (ag / al)))
+    return rsi.reindex(series.index)
 
-# ઐતિહાસિક ડેટા ફેચિંગ
-@st.cache_data(ttl=300)
-def fetch_etf_data(ticker_list):
-    if not ticker_list:
-        return None
-    symbols = list(set([f"{t}.NS" for t in ticker_list] + [BENCHMARK_SYMBOL, "GOLDBEES.NS", "SILVERBEES.NS"]))
-    df = yf.download(symbols, period="5y", interval="1d", auto_adjust=False, progress=False)
-    if df.empty:
-        return None
-    if isinstance(df.columns, pd.MultiIndex):
-        raw = df['Close'].copy() if 'Close' in df.columns.levels[0] else df.xs('Close', axis=1, level=0, drop_level=True).copy()
+@st.cache_data(ttl=900)  # 15-minute cache
+def load_scanner_data():
+    tickers = list(ETF_UNIVERSE.keys()) + [BENCHMARK]
+    raw = yf.download(tickers, period="2y", interval="1d", auto_adjust=False, progress=False)
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        d_open = raw["Open"].ffill()
+        d_high = raw["High"].ffill()
+        d_low = raw["Low"].ffill()
+        d_close = raw["Close"].ffill()
     else:
-        raw = df['Close'].copy() if 'Close' in df else df.copy()
-    return raw.ffill()
+        raise ValueError("Unexpected Yahoo Finance data format.")
 
-# રિયલ-ટાઇમ માર્કેટ ડેટા (Yahoo Finance JSON API)
-def fetch_realtime_quotes(ticker_list):
-    quotes = {}
-    for ticker in ticker_list:
-        sym = f"{ticker}.NS"
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1m&range=1d"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        try:
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode())
-                meta = data['chart']['result'][0]['meta']
-                ltp = float(meta.get('regularMarketPrice', 0.0))
-                prev_close = float(meta.get('chartPreviousClose', 0.0))
-                change_pct = ((ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
-                quotes[ticker] = (ltp, change_pct)
-        except Exception:
-            try:
-                t = yf.Ticker(sym)
-                info = t.fast_info
-                ltp = float(info['lastPrice'])
-                prev_close = float(info['previousClose'])
-                change_pct = ((ltp - prev_close) / prev_close) * 100.0 if prev_close > 0 else 0.0
-                quotes[ticker] = (ltp, change_pct)
-            except Exception:
-                quotes[ticker] = (None, 0.0)
-    return quotes
+    # Resample to Weekly Friday candles (includes live current week data)
+    w_open = d_open.resample("W-FRI").first()
+    w_high = d_high.resample("W-FRI").max()
+    w_low = d_low.resample("W-FRI").min()
+    w_close = d_close.resample("W-FRI").last()
 
-if not selected_tickers:
-    st.warning("No ETFs available in the basket.")
-else:
-    with st.spinner("Fetching live market data..."):
-        df_daily = fetch_etf_data(selected_tickers)
-        live_quotes = fetch_realtime_quotes(selected_tickers)
+    bench_w = w_close[BENCHMARK].ffill()
+    rows = []
+    weekly_charts = {}
 
-        if df_daily is not None and not df_daily.empty:
-            bench_daily = df_daily[BENCHMARK_SYMBOL].dropna() if BENCHMARK_SYMBOL in df_daily.columns else None
-            bench_weekly = bench_daily.resample('W-FRI').last().ffill() if bench_daily is not None else None
+    for ticker, asset_type in ETF_UNIVERSE.items():
+        if ticker not in d_close.columns or d_close[ticker].dropna().empty:
+            continue
 
-            # સિલ્વર vs ગોલ્ડ રેશિયો મોમેન્ટમ
-            silver_vs_gold_mrs = 0.0
-            if "GOLDBEES.NS" in df_daily.columns and "SILVERBEES.NS" in df_daily.columns:
-                g_weekly = df_daily["GOLDBEES.NS"].dropna().resample('W-FRI').last().ffill()
-                s_weekly = df_daily["SILVERBEES.NS"].dropna().resample('W-FRI').last().ffill()
-                combined_gs = pd.concat([s_weekly, g_weekly], axis=1, join='inner')
-                ratio_series = combined_gs.iloc[:, 0] / combined_gs.iloc[:, 1]
-                sma52_ratio = ratio_series.rolling(52).mean()
-                mrs_gs_series = (((ratio_series / sma52_ratio) - 1.0) * 100.0).dropna()
-                silver_vs_gold_mrs = float(mrs_gs_series.iloc[-1]) if not mrs_gs_series.empty else 0.0
+        s_daily = d_close[ticker].dropna()
+        ltp = float(s_daily.iloc[-1])
+        prev_day = float(s_daily.iloc[-2]) if len(s_daily) >= 2 else ltp
+        day_chg_pct = ((ltp - prev_day) / prev_day) * 100.0
 
-            data_rows = []
+        # 52-Week High distance
+        high_52w = float(d_high[ticker].dropna().tail(252).max())
+        dist_52w_pct = ((ltp - high_52w) / high_52w) * 100.0
 
-            for ticker in selected_tickers:
-                sym = f"{ticker}.NS"
-                if sym not in df_daily.columns:
-                    continue
+        # Weekly indicators
+        s_w = w_close[ticker].dropna()
+        if len(s_w) < 25:
+            continue
 
-                d_series = df_daily[sym].dropna().copy()
-                if len(d_series) < 252:
-                    continue
+        ema20_s = s_w.ewm(span=20, adjust=False).mean()
+        rsi_s = calculate_tv_wilder_rsi(s_w, 14)
 
-                try:
-                    ltp, daily_change_pct = live_quotes.get(ticker, (None, 0.0))
-                    if ltp is None or ltp == 0.0:
-                        ltp = float(d_series.iloc[-1])
+        ema20_now = float(ema20_s.iloc[-1])
+        rsi_now = float(rsi_s.iloc[-1])
 
-                    # સાપ્તાહિક કેન્ડલમાં આજનો લાઈવ LTP ઉમેરવો
-                    w_series = d_series.resample('W-FRI').last().ffill()
-                    w_series_live = w_series.copy()
-                    w_series_live.iloc[-1] = ltp
+        # Mansfield RS vs Nifty 500 (52-week baseline) & 4W RS Velocity
+        rp = s_w / bench_w.reindex(s_w.index).ffill()
+        rp_sma52 = rp.rolling(52, min_periods=20).mean()
+        mrs_s = ((rp / rp_sma52) - 1.0) * 100.0
 
-                    # Weekly 20 EMA & Wilder's RSI
-                    ema20 = float(w_series_live.ewm(span=20, adjust=False).mean().iloc[-1])
-                    rsi = calculate_tradingview_rsi(w_series_live, 14)
-                    if np.isnan(rsi):
-                        continue
+        mrs_now = float(mrs_s.iloc[-1])
+        mrs_4w_ago = float(mrs_s.iloc[-5]) if len(mrs_s) >= 5 else mrs_now
+        rs_vel_4w = mrs_now - mrs_4w_ago
 
-                    # 52-Week High
-                    high_52w = float(w_series_live.iloc[-52:].max())
-                    if ltp > high_52w:
-                        high_52w = ltp
-                    dist_52w_pct = ((ltp - high_52w) / high_52w) * 100.0
-
-                    # 6M/12M Composite Return & Annualized Volatility
-                    ret_26w = ((ltp - float(w_series_live.iloc[-26])) / float(w_series_live.iloc[-26])) * 100.0 if len(w_series_live) >= 26 else 0.0
-                    ret_52w = ((ltp - float(w_series_live.iloc[-52])) / float(w_series_live.iloc[-52])) * 100.0 if len(w_series_live) >= 52 else 0.0
-                    composite_mom = (ret_26w + ret_52w) / 2.0
-
-                    daily_ret = d_series.pct_change().dropna()[-252:]
-                    volatility = float(daily_ret.std() * np.sqrt(252) * 100.0) if len(daily_ret) >= 50 else 0.0
-                    raw_mom = (composite_mom / volatility) if volatility > 0 else -999.0
-
-                    buffer_ema_pct = ((ltp - ema20) / ema20) * 100.0
-                    above_ema = ltp > ema20
-                    rsi_entry_band = (rsi >= 60.0) and (rsi <= 75.0)
-
-                    is_gold = (ticker == "GOLDBEES")
-                    is_silver = (ticker == "SILVERBEES")
-                    is_commodity = is_gold or is_silver
-
-                    if is_silver:
-                        mrs_val = silver_vs_gold_mrs
-                        mrs_display = f"Bullish (+{silver_vs_gold_mrs:.1f}%)" if silver_vs_gold_mrs > 0 else f"Bearish ({silver_vs_gold_mrs:.1f}%)"
-                        rs_cond = True
-                    elif is_gold:
-                        mrs_val = -silver_vs_gold_mrs
-                        mrs_display = "Bullish (Favoured)" if silver_vs_gold_mrs <= 0 else "Neutral (Defensive)"
-                        rs_cond = True
-                    else:
-                        mrs = 0.0
-                        mrs_display = "0.00"
-                        if bench_weekly is not None:
-                            combined = pd.concat([w_series_live, bench_weekly], axis=1, join='inner')
-                            ratio = combined.iloc[:, 0] / combined.iloc[:, 1]
-                            sma52 = ratio.rolling(52).mean()
-                            mrs_series = (((ratio / sma52) - 1.0) * 100.0).dropna()
-                            mrs = float(mrs_series.iloc[-1]) if not mrs_series.empty else 0.0
-                            mrs_display = f"{mrs:.2f}"
-                        mrs_val = mrs
-                        rs_cond = (mrs > 0.0) if use_rs_filter else True
-
-                    mom_cond = (composite_mom > 0.0) if use_mom_filter else True
-                    qualified_entry = above_ema and rsi_entry_band and rs_cond and mom_cond
-
-                    data_rows.append({
-                        'ETF': ticker,
-                        'Type': "Commodity" if is_commodity else "Equity",
-                        'LTP': round(ltp, 2),
-                        'Change (%)': round(daily_change_pct, 2),
-                        '52W High (%)': round(dist_52w_pct, 2),
-                        'EMA 20': round(ema20, 2),
-                        'buffer_ema_pct': buffer_ema_pct,
-                        'RSI': round(rsi, 2),
-                        'Mansfield RS': mrs_display,
-                        'mrs_val': mrs_val,
-                        'raw_mom': raw_mom,
-                        'above_ema': above_ema,
-                        'qualified_entry': qualified_entry
-                    })
-                except Exception:
-                    continue
-
-            if data_rows:
-                df = pd.DataFrame(data_rows)
-
-                # ૧ થી ૧૦૦ પર્સેન્ટાઇલ મોમેન્ટમ સ્કોર
-                df['Mom Score'] = (df['raw_mom'].rank(pct=True) * 100).round().astype(int)
-
-                score_series = df['RSI'].copy()
-                if use_rs_filter:
-                    score_series += (df['mrs_val'] * 2.0)
-                if use_mom_filter:
-                    score_series += (df['Mom Score'] * 0.25)
-                df['score'] = score_series
-
-                df = df.sort_values(by=['qualified_entry', 'score', 'RSI'], ascending=[False, False, False]).reset_index(drop=True)
-                df['Rank'] = range(1, len(df) + 1)
-
-                actions = []
-                for _, r in df.iterrows():
-                    if not r['above_ema']:
-                        actions.append("🔴 Exit Now")
-                    elif r['qualified_entry'] and r['Rank'] <= 5:
-                        actions.append("🟢 Fresh Buy")
-                    elif r['buffer_ema_pct'] <= 2.0:
-                        actions.append("⚠️ Near Exit")
-                    else:
-                        actions.append("🟡 Safe Hold")
-                df['Friday Action'] = actions
-
-                def highlight_rsi(val):
-                    if 60 <= val <= 75: return 'background-color: #2E7D32; color: white;'
-                    elif val > 75: return 'background-color: #FFA726; color: black;'
-                    elif val <= 40: return 'background-color: #C62828; color: white;'
-                    elif val <= 50: return 'background-color: #FFCDD2; color: black;'
-                    return ''
-
-                def highlight_change(val):
-                    if val > 0: return 'color: #2E7D32; font-weight: bold;'
-                    elif val < 0: return 'color: #C62828; font-weight: bold;'
-                    return 'color: gray;'
-
-                def highlight_52w(val):
-                    if val >= -3.0: return 'color: #2E7D32; font-weight: bold;'
-                    elif val <= -12.0: return 'color: #C62828;'
-                    return ''
-
-                def highlight_ema_row(row):
-                    styles = [''] * len(row)
-                    ema_idx = row.index.get_loc('EMA 20')
-                    if row['LTP'] > row['EMA 20']:
-                        styles[ema_idx] = 'background-color: #2E7D32; color: white; font-weight: bold;'
-                    else:
-                        styles[ema_idx] = 'background-color: #C62828; color: white; font-weight: bold;'
-                    return styles
-
-                def highlight_mrs(val):
-                    val_str = str(val)
-                    if "Bullish" in val_str:
-                        return 'background-color: #2E7D32; color: white;'
-                    elif "Bearish" in val_str:
-                        return 'background-color: #C62828; color: white;'
-                    elif "Neutral" in val_str:
-                        return 'background-color: #FFF9C4; color: black;'
-                    try:
-                        f_val = float(val)
-                        if f_val > 5: return 'background-color: #2E7D32; color: white;'
-                        elif f_val > 0: return 'background-color: #81C784; color: black;'
-                        elif f_val < -5: return 'background-color: #C62828; color: white;'
-                        elif f_val < 0: return 'background-color: #FFCDD2; color: black;'
-                    except Exception:
-                        pass
-                    return ''
-
-                def highlight_mom_score(val):
-                    try:
-                        score = int(val)
-                        if score >= 80:
-                            return 'background-color: #2E7D32; color: white; font-weight: bold;'
-                        elif score >= 60:
-                            return 'background-color: #81C784; color: black;'
-                        elif score <= 35:
-                            return 'background-color: #C62828; color: white; font-weight: bold;'
-                        return ''
-                    except Exception:
-                        return ''
-
-                # સાઇડબાર ચેકબૉક્સ મુજબ ડાયનેમિક કૉલમ્સ
-                cols_to_show = ['Rank', 'ETF', 'Type', 'LTP', 'Change (%)', '52W High (%)', 'EMA 20', 'RSI']
-                if use_rs_filter:
-                    cols_to_show.append('Mansfield RS')
-                if use_mom_filter:
-                    cols_to_show.append('Mom Score')
-                cols_to_show.append('Friday Action')
-
-                view_df = df[cols_to_show]
-                style_pipe = view_df.style.apply(highlight_ema_row, axis=1)\
-                                          .map(highlight_rsi, subset=['RSI'])\
-                                          .map(highlight_change, subset=['Change (%)'])\
-                                          .map(highlight_52w, subset=['52W High (%)'])
-
-                if use_rs_filter:
-                    style_pipe = style_pipe.map(highlight_mrs, subset=['Mansfield RS'])
-                if use_mom_filter:
-                    style_pipe = style_pipe.map(highlight_mom_score, subset=['Mom Score'])
-
-                format_dict = {
-                    'LTP': '₹{:.2f}',
-                    'Change (%)': '{:+.2f}%',
-                    '52W High (%)': '{:+.2f}%',
-                    'EMA 20': '₹{:.2f}',
-                    'RSI': '{:.2f}'
-                }
-                if use_mom_filter:
-                    format_dict['Mom Score'] = '{:d}'
-
-                styled_df = style_pipe.format(format_dict)
-                st.dataframe(styled_df, use_container_width=True, hide_index=True)
-            else:
-                st.warning("Market data is currently updating. Please refresh in a moment.")
+        # Action Classification (Strict Rising RS M1 Rules)
+        if ltp < ema20_now:
+            action = "🔴 Exit Now"
+            priority_rank = 4
+            priority_score = 0.0
+        elif (60.0 <= rsi_now <= 75.0) and (mrs_now > 0) and (rs_vel_4w > 0):
+            action = "🟢 Fresh Buy"
+            priority_rank = 1
+            priority_score = round(rsi_now + (2.0 * rs_vel_4w), 1)
+        elif (60.0 <= rsi_now <= 75.0) and (mrs_now <= 0 or rs_vel_4w <= 0):
+            action = "🟡 Watch (Weak RS)"
+            priority_rank = 2
+            priority_score = round(rsi_now, 1)
+        elif (rsi_now > 75.0) or (56.0 <= rsi_now < 60.0):
+            action = "🔵 Safe Hold"
+            priority_rank = 3
+            priority_score = round(rsi_now, 1)
         else:
-            st.error("Failed to fetch data from Yahoo Finance. Please refresh.")
-            
+            action = "🟠 Near Exit"
+            priority_rank = 3
+            priority_score = round(rsi_now, 1)
+
+        sym_clean = ticker.replace(".NS", "")
+        qty_to_buy = int(per_slot_amt // ltp) if action == "🟢 Fresh Buy" else 0
+
+        rows.append({
+            "ETF": sym_clean,
+            "Type": asset_type,
+            "LTP": round(ltp, 2),
+            "Chg (%)": round(day_chg_pct, 2),
+            "52W High (%)": round(dist_52w_pct, 2),
+            "EMA 20": round(ema20_now, 2),
+            "RSI": round(rsi_now, 2),
+            "Mansfield RS": round(mrs_now, 2),
+            "RS 4W Chg": round(rs_vel_4w, 2),
+            "Priority Score": priority_score,
+            "Action": action,
+            "Slot Qty": qty_to_buy,
+            "_sort_group": priority_rank
+        })
+
+        # Store chart data
+        chart_df = pd.DataFrame({
+            "Open": w_open[ticker],
+            "High": w_high[ticker],
+            "Low": w_low[ticker],
+            "Close": w_close[ticker],
+            "EMA20": ema20_s,
+            "RSI": rsi_s
+        }).dropna().tail(60)
+        weekly_charts[sym_clean] = chart_df
+
+    df_out = pd.DataFrame(rows)
+    df_out = df_out.sort_values(by=["_sort_group", "Priority Score", "RSI"], ascending=[True, False, False])
+    return df_out.drop(columns=["_sort_group"]).reset_index(drop=True), weekly_charts
+
+# ==============================================================================
+# 4. RENDER DASHBOARD & SCANNER TABLE
+# ==============================================================================
+with st.spinner("Fetching live NSE ETF data..."):
+    scanner_df, charts_dict = load_scanner_data()
+
+fresh_buys = scanner_df[scanner_df["Action"] == "🟢 Fresh Buy"]
+exit_list = scanner_df[scanner_df["Action"] == "🔴 Exit Now"]
+
+# Top Summary Metrics
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("🟢 Fresh Buy Candidates", len(fresh_buys))
+c2.metric("🔴 Exit Signals (< 20 EMA)", len(exit_list))
+c3.metric("Top Priority ETF", fresh_buys.iloc[0]["ETF"] if not fresh_buys.empty else "None (Park in LIQUIDCASE)")
+c4.metric("Deployable Cash (Open Slots)", f"₹{open_slots * per_slot_amt:,.0f}")
+
+if not fresh_buys.empty and open_slots > 0:
+    top_picks = fresh_buys.head(open_slots)
+    pick_summary = ", ".join([f"**{r['ETF']}** ({r['Slot Qty']} Qty @ ₹{r['LTP']})" for _, r in top_picks.iterrows()])
+    st.success(f"🎯 **Actionable Buy for {open_slots} Empty Slot(s):** {pick_summary}")
+elif fresh_buys.empty and open_slots > 0:
+    st.warning("⏳ **No ETF qualifies for Fresh Buy today.** Keep empty slot capital parked in **LIQUIDCASE**.")
+
+# Main Scanner Table
+st.subheader("📋 Weekly ETF Momentum & Rising RS Table")
+st.dataframe(
+    scanner_df,
+    use_container_width=True,
+    hide_index=True,
+    height=610
+)
+
+# ==============================================================================
+# 5. INTERACTIVE WEEKLY CANDLESTICK + 20 EMA + RSI CHART
+# ==============================================================================
+st.subheader("📈 Weekly Chart Verification (Candlestick + 20 EMA + RSI)")
+selected_etf = st.selectbox("Select ETF to inspect weekly chart:", options=scanner_df["ETF"].tolist())
+
+if selected_etf in charts_dict:
+    cdf = charts_dict[selected_etf]
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.72, 0.28]
+    )
+    fig.add_trace(go.Candlestick(
+        x=cdf.index, open=cdf["Open"], high=cdf["High"], low=cdf["Low"], close=cdf["Close"],
+        name=selected_etf
+    ), row=1, col=1)
+    fig.add_trace(go.Scatter(
+        x=cdf.index, y=cdf["EMA20"], mode="lines", name="Weekly 20 EMA",
+        line=dict(color="#2563eb", width=2)
+    ), row=1, col=1)
+    fig.add_trace(go.Scatter(
+        x=cdf.index, y=cdf["RSI"], mode="lines", name="Weekly RSI(14)",
+        line=dict(color="#9333ea", width=2)
+    ), row=2, col=1)
+
+    fig.add_hline(y=75, line_dash="dash", line_color="red", row=2, col=1)
+    fig.add_hline(y=60, line_dash="dash", line_color="green", row=2, col=1)
+
+    fig.update_layout(
+        height=520, xaxis_rangeslider_visible=False, template="plotly_white",
+        margin=dict(l=10, r=10, t=25, b=10), hovermode="x unified"
+    )
+    st.plotly_chart(fig, use_container_width=True)
+    
