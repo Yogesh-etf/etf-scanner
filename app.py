@@ -4,67 +4,59 @@ import yfinance as yf
 import streamlit as st
 
 # ==============================================================================
-# 1. PAGE CONFIG & MOBILE-FRIENDLY COMPACT CSS
+# 1. PAGE CONFIG & MOBILE-FRIENDLY CSS (NO HEADER OVERLAP, CLEAR REFRESH ICON)
 # ==============================================================================
 st.set_page_config(page_title="M1 ETF Scanner", layout="wide", initial_sidebar_state="collapsed")
 
 st.markdown("""
     <style>
         .block-container {
-            padding-top: 0.9rem !important;
+            padding-top: 3.1rem !important;
             padding-bottom: 1rem !important;
             padding-left: 0.7rem !important;
             padding-right: 0.7rem !important;
         }
-        /* Mobile par pan top-left Refresh icon ane Heading ek j line ma rahe te mate */
+        /* Top-left Refresh button + Heading ek j line ma clear rahe te mate */
         div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type {
+            display: flex !important;
+            flex-direction: row !important;
             flex-wrap: nowrap !important;
             align-items: center !important;
-            gap: 0.5rem !important;
+            gap: 0.6rem !important;
+            margin-bottom: 0.4rem !important;
         }
-        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:first-child {
-            width: 44px !important;
-            min-width: 44px !important;
-            max-width: 44px !important;
-            flex: 0 0 44px !important;
+        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type > div:first-child {
+            width: 54px !important;
+            min-width: 54px !important;
+            max-width: 54px !important;
+            flex: 0 0 54px !important;
         }
-        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type > div[data-testid="column"]:nth-child(2) {
+        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type > div:nth-child(2) {
             flex: 1 1 auto !important;
             min-width: 0 !important;
         }
         div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:first-of-type button {
-            padding: 0.25rem 0.45rem !important;
-            min-height: 36px !important;
-            height: 36px !important;
-            width: 40px !important;
+            width: 50px !important;
+            min-width: 50px !important;
+            height: 40px !important;
+            min-height: 40px !important;
+            padding: 0 !important;
+            font-size: 1.15rem !important;
+            border-radius: 8px !important;
         }
         .mobile-header {
-            font-size: 1.22rem;
+            font-size: 1.18rem;
             font-weight: 700;
-            line-height: 1.25;
+            line-height: 1.2;
             margin: 0;
         }
         .mobile-sub {
-            font-size: 0.78rem;
+            font-size: 0.75rem;
             color: #6b7280;
-            margin: 0.1rem 0 0 0;
+            margin: 0.15rem 0 0 0;
         }
     </style>
 """, unsafe_allow_html=True)
-
-# ==============================================================================
-# 2. TOP-LEFT SMALL REFRESH ICON + CLEAN HEADING
-# ==============================================================================
-h_col1, h_col2 = st.columns([1, 9])
-with h_col1:
-    if st.button("🔄", help="Refresh Live Data"):
-        st.cache_data.clear()
-        st.rerun()
-with h_col2:
-    st.markdown("""
-        <div class="mobile-header">📊 M1 Weekly ETF Scanner</div>
-        <div class="mobile-sub">Weekly 20 EMA + RSI + Rising Mansfield RS</div>
-    """, unsafe_allow_html=True)
 
 BENCHMARK = "^CRSLDX"  # Nifty 500
 
@@ -88,7 +80,7 @@ ETF_UNIVERSE = {
 }
 
 # ==============================================================================
-# 3. LEFT SIDEBAR: ACTIVE ENTRY FILTERS & CAPITAL ALLOCATION (TAP LEFT TOGGLE)
+# 2. LEFT SIDEBAR: ACTIVE ENTRY FILTERS & CAPITAL ALLOCATION
 # ==============================================================================
 with st.sidebar:
     st.header("🎛️ Active Entry Filters")
@@ -107,7 +99,7 @@ with st.sidebar:
     st.info(f"**Per Slot:** ₹{per_slot_amt:,.0f} ({100/max_slots:.1f}%)")
 
 # ==============================================================================
-# 4. DATA FETCHING & TRADINGVIEW WILDER RSI(14)
+# 3. TRADINGVIEW WILDER RSI(14) & LIVE INTRADAY INJECTION
 # ==============================================================================
 def calculate_tv_wilder_rsi(series, period=14):
     clean = series.dropna()
@@ -129,18 +121,64 @@ def calculate_tv_wilder_rsi(series, period=14):
         rsi.iloc[idx] = 100.0 if al == 0 else 100.0 - (100.0 / (1.0 + (ag / al)))
     return rsi.reindex(series.index)
 
-@st.cache_data(ttl=900)
-def fetch_market_data():
+@st.cache_data(ttl=60)  # 1-minute cache for live market updates
+def fetch_live_market_data():
     tickers = list(ETF_UNIVERSE.keys()) + [BENCHMARK]
-    raw = yf.download(tickers, period="2y", interval="1d", auto_adjust=False, progress=False)
 
-    d_high = raw["High"].ffill()
-    d_close = raw["Close"].ffill()
+    # Step A: Historical 2Y Daily Data
+    raw_hist = yf.download(tickers, period="2y", interval="1d", auto_adjust=False, progress=False)
+    d_high = raw_hist["High"].copy()
+    d_close = raw_hist["Close"].copy()
+
+    # Normalize index to clean dates (tz-naive)
+    d_high.index = pd.to_datetime(d_high.index).tz_localize(None).normalize()
+    d_close.index = pd.to_datetime(d_close.index).tz_localize(None).normalize()
+    d_high = d_high[~d_high.index.duplicated(keep="last")].sort_index()
+    d_close = d_close[~d_close.index.duplicated(keep="last")].sort_index()
+
+    # Step B: Live Intraday 5m Data (so RSI & EMA20 update live during market hours)
+    now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    today_date = now_ist.tz_localize(None).normalize()
+
+    try:
+        raw_intra = yf.download(tickers, period="5d", interval="5m", auto_adjust=False, progress=False)
+        if not raw_intra.empty and "Close" in raw_intra:
+            intra_c = raw_intra["Close"].copy()
+            intra_h = raw_intra["High"].copy()
+
+            if intra_c.index.tz is not None:
+                intra_c.index = intra_c.index.tz_convert("Asia/Kolkata").tz_localize(None)
+                intra_h.index = intra_h.index.tz_convert("Asia/Kolkata").tz_localize(None)
+
+            today_intra_c = intra_c[intra_c.index.normalize() == today_date]
+            today_intra_h = intra_h[intra_h.index.normalize() == today_date]
+
+            if not today_intra_c.empty:
+                if today_date not in d_close.index:
+                    d_close.loc[today_date] = np.nan
+                    d_high.loc[today_date] = np.nan
+
+                for t in tickers:
+                    if t in today_intra_c.columns:
+                        valid_c = today_intra_c[t].dropna()
+                        valid_h = today_intra_h[t].dropna()
+                        if not valid_c.empty:
+                            live_p = float(valid_c.iloc[-1])
+                            d_close.loc[today_date, t] = live_p
+                            prev_h = d_high.loc[today_date, t]
+                            live_h = float(valid_h.max()) if not valid_h.empty else live_p
+                            d_high.loc[today_date, t] = live_h if pd.isna(prev_h) else max(float(prev_h), live_h)
+    except Exception:
+        pass  # Fallback smoothly to daily closes if intraday feed is temporarily unavailable
+
+    d_high = d_high.ffill()
+    d_close = d_close.ffill()
+
+    # Step C: Resample to Weekly Friday (includes today's live price in current week)
     w_close = d_close.resample("W-FRI").last()
-
     bench_w = w_close[BENCHMARK].ffill()
-    metrics_list = []
 
+    metrics_list = []
     for ticker, asset_type in ETF_UNIVERSE.items():
         if ticker not in d_close.columns or d_close[ticker].dropna().empty:
             continue
@@ -183,14 +221,30 @@ def fetch_market_data():
             "RS 4W": round(rs_vel_4w, 2)
         })
 
-    return pd.DataFrame(metrics_list)
+    updated_str = now_ist.strftime("%d-%b %I:%M:%S %p IST")
+    return pd.DataFrame(metrics_list), updated_str
 
 # ==============================================================================
-# 5. APPLY SIDEBAR FILTERS & DISPLAY PINNED-COLUMN TABLE
+# 4. TOP-LEFT REFRESH ICON + HEADER & LIVE DATA LOAD
 # ==============================================================================
-with st.spinner("Loading live ETF data..."):
-    base_df = fetch_market_data()
+h_col1, h_col2 = st.columns([1, 8])
+with h_col1:
+    if st.button("🔄", help="Refresh Live Data"):
+        st.cache_data.clear()
+        st.rerun()
 
+with st.spinner("Fetching live prices & RSI..."):
+    base_df, last_updated = fetch_live_market_data()
+
+with h_col2:
+    st.markdown(f"""
+        <div class="mobile-header">📊 M1 Weekly ETF Scanner</div>
+        <div class="mobile-sub">Live Updated: {last_updated}</div>
+    """, unsafe_allow_html=True)
+
+# ==============================================================================
+# 5. APPLY SIDEBAR FILTERS & RENDER PINNED MOBILE TABLE
+# ==============================================================================
 actions, scores, qtys, sort_groups = [], [], [], []
 
 for _, r in base_df.iterrows():
@@ -259,7 +313,7 @@ st.dataframe(
         "ETF": st.column_config.TextColumn("ETF", pinned=True, width="small"),
         "Action": st.column_config.TextColumn("Action", width="small"),
         "LTP": st.column_config.NumberColumn("LTP", format="%.2f", width="small"),
-        "RSI": st.column_config.NumberColumn("RSI", format="%.1f", width="small"),
+        "RSI": st.column_config.NumberColumn("RSI", format="%.2f", width="small"),
         "EMA20": st.column_config.NumberColumn("EMA20", format="%.2f", width="small"),
         "MRS": st.column_config.NumberColumn("Mansfield RS", format="%.2f", width="small"),
         "RS 4W": st.column_config.NumberColumn("RS 4W Chg", format="%+.2f", width="small"),
